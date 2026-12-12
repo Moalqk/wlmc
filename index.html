@@ -1038387,6 +1038387,304 @@ window.__YYMC_SOUND_PACK={"events":{"block.chest.open":[{"name":"block/chest/ope
   try { console.log('[坐垫] 联机坐姿同步已启用'); } catch (e) {}
 })();
 </script>
+<script>
+/* WLMC 联机界面补丁
+ * - 主界面（多人游戏）：刷新 / 加入房间 / 返回
+ * - 游戏内 设置(暂停菜单)：「开房间」→ 公开房间 / 私人房间 → 8 位邀请码（大写英文+数字）
+ * - 联机临时世界不会出现在「选择世界」里
+ * - 客人进入后自动切轻量画质
+ */
+(function () {
+  'use strict';
+  if (typeof MultiplayerScreen === 'undefined' || typeof LocalHost === 'undefined' || typeof joinLocalRoom !== 'function') {
+    try { console.warn('[联机界面] 缺少依赖，跳过补丁'); } catch (e) {}
+    return;
+  }
+
+  const CODE_LEN = 8;
+  const CODE_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+  function makeCode() {
+    let s = '';
+    for (let i = 0; i < CODE_LEN; i++) s += CODE_CHARS[Math.random() * CODE_CHARS.length | 0];
+    return s;
+  }
+  const normCode = v => String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, CODE_LEN);
+  const hostName = g => {
+    try { if (typeof Account !== 'undefined' && Account.loggedIn && Account.name) return Account.name; } catch (e) {}
+    try { if (g && g.settings && g.settings.netName) return g.settings.netName; } catch (e) {}
+    return 'Steve';
+  };
+  function ensureWorld(g, code, say) {
+    return new Promise(res => {
+      if (g.state === 'play' && g.worldMeta && g.world) return res(true);
+      try { say && say('正在准备联机世界…'); } catch (e) {}
+      try { Promise.resolve(g.createWorld('联机世界 ' + code, String(code), 'survival', false, {})).catch(() => {}); } catch (e) {}
+      let n = 0;
+      const iv = setInterval(() => {
+        n++;
+        if (g.state === 'play' && g.worldMeta && g.world) { clearInterval(iv); setTimeout(() => res(true), 300); }
+        else if (n > 400) { clearInterval(iv); res(false); }
+      }, 200);
+    });
+  }
+  const probe = code => {
+    if (typeof window.__YYMC_CHECK_ROOM === 'function') return window.__YYMC_CHECK_ROOM(code);
+    return Promise.resolve(true);
+  };
+
+  // ---- 联机临时世界：不出现在「选择世界」里
+  const TMP_KEY = 'wlmc-temp-worlds';
+  const readTmp = () => { try { const a = JSON.parse(localStorage.getItem(TMP_KEY) || '[]'); return Array.isArray(a) ? a : []; } catch (e) { return []; } };
+  function markTmp(id) {
+    if (!id) return;
+    try {
+      const a = readTmp();
+      if (a.indexOf(id) < 0) { a.push(id); localStorage.setItem(TMP_KEY, JSON.stringify(a.slice(-40))); }
+    } catch (e) {}
+  }
+  if (typeof DB !== 'undefined' && typeof DB.listWorlds === 'function') {
+    const origList = DB.listWorlds.bind(DB);
+    DB.listWorlds = function () {
+      return Promise.resolve(origList.apply(DB, arguments)).then(list => {
+        const hide = readTmp();
+        return (list || []).filter(w => w && hide.indexOf(w.id) < 0);
+      });
+    };
+  }
+
+  function killInstances() {
+    try {
+      if (typeof Instances !== 'undefined') {
+        Instances.stale = false;
+        Instances.leaving = false;
+        Instances.announce = function () {};
+        Instances.heard = function () {};
+        Instances.shown = function () {};
+        Instances.goStale = function () {};
+        if (Instances.el && Instances.el.parentNode) Instances.el.parentNode.removeChild(Instances.el);
+        Instances.el = null;
+      }
+    } catch (e) {}
+  }
+  function enterLocalMode() {
+    window.__YYMC_LOCALNET = true;
+    killInstances();
+  }
+  function tuneGuest(g) {
+    try {
+      const st = g.settings;
+      if (!st) return;
+      if (st.renderDist > 3) st.renderDist = 3;
+      st.graphics = 'fast';
+      st.clouds = false;
+      st.shaders = 0;
+      st.dynRes = true;
+      if (g.applySettings) g.applySettings();
+      console.log('[联机] 客人已切到轻量画质（视距 3 / 流畅 / 无云 / 无光影）');
+      try {
+        g.ui.message('已自动切到轻量画质。还卡的话：设置 → 画面 → 把「渲染距离」调到 3，画质选「流畅」', '#FFD24A');
+      } catch (e) {}
+    } catch (e) {}
+  }
+
+  // ---------------------------------------------------------------- 开房间（公开 / 私人）
+  class WCreate extends MenuScreen {
+    constructor(game, parent) {
+      super(game, '开房间');
+      this.parent = parent;
+      this.priv = false;
+      this.code = makeCode();
+      this.busy = false;
+      this.note = '';
+      this.titleY = 16;
+      this.layout();
+    }
+    layout() {
+      const u = this.game.ui, cx = u.w / 2, W = Math.min(200, u.w - 20);
+      this.widgets = [
+        { x: cx - 100, y: u.h - 120, w: 98, h: 20, label: '公开房间', gold: !this.priv, onClick: () => { this.priv = false; this.layout(); } },
+        { x: cx + 2, y: u.h - 120, w: 98, h: 20, label: '私人房间', gold: this.priv, onClick: () => { this.priv = true; this.layout(); } },
+        { x: cx - 100, y: u.h - 88, w: 98, h: 20, label: '换个邀请码', enabled: !this.busy, onClick: () => { this.code = makeCode(); this.layout(); } },
+        { x: cx + 2, y: u.h - 88, w: 98, h: 20, gold: true, label: this.busy ? '正在开房…' : '开房间', enabled: !this.busy, onClick: () => this.submit() },
+        { x: cx - W / 2, y: u.h - 40, w: W, h: 20, label: '返回', enabled: !this.busy, onClick: () => this.game.ui.open(this.parent) }
+      ];
+    }
+    drawExtra(ui) {
+      const c = ui.ctx, cx = ui.w / 2;
+      Font.center(c, this.priv ? '私人房间：不显示在列表，朋友靠邀请码进' : '公开房间：会显示在公开列表，谁都能进', cx, 52, '#EAF2FF');
+      Font.center(c, '邀请码（8 位，大写英文+数字）', cx, 84, '#A0A0A0');
+      Font.center(c, this.code, cx, 106, '#FFE27A');
+      Font.center(c, '把邀请码发给朋友：他们在「多人游戏 → 加入房间」输入', cx, 136, '#A0A0A0');
+      Font.center(c, '房主离开游戏 / 切后台，房间就没了', cx, 154, '#808080');
+      if (this.note) Font.center(c, fitText(this.note, ui.w - 8), cx, ui.h - 160, '#FF8080');
+    }
+    async submit() {
+      const g = this.game;
+      const code = normCode(this.code);
+      if (code.length !== CODE_LEN) { this.note = '邀请码要 ' + CODE_LEN + ' 位大写英文/数字'; this.layout(); return; }
+      this.code = code;
+      this.busy = true;
+      this.note = '正在准备世界…';
+      this.layout();
+      try {
+        enterLocalMode();
+        const ok = await ensureWorld(g, code, t => { this.note = t; });
+        if (!ok) throw new Error('没能进入世界，请重试');
+        try { if (g.worldMeta && g.worldMeta.id) markTmp(g.worldMeta.id); } catch (e) {}
+        this.note = '正在开房…';
+        const h = new LocalHost(g, code);
+        await h.open();
+        g.p2pHost = h;
+        try {
+          if (this.priv && h.ws && h.ws.readyState === 1) h.ws.send(JSON.stringify({ t: 'hostcfg', private: true }));
+        } catch (e) {}
+        if (!this.priv) {
+          try { window.__YYMC_REGISTER_ROOM && window.__YYMC_REGISTER_ROOM({ code, name: '联机世界', owner: hostName(g) }); } catch (e) {}
+        }
+        try { g.ui.hideInput(); } catch (e) {}
+        g.ui.close();
+        g.ui.message('房间开好了：邀请码 ' + code + (this.priv ? '（私人房间）' : '（公开房间）') + ' —— 朋友在「多人游戏 → 加入房间」输入它', '#55FF55');
+      } catch (e) {
+        this.busy = false;
+        this.note = (e && e.message) || '开房间失败';
+        this.layout();
+      }
+    }
+    onEsc() { this.game.ui.open(this.parent); }
+  }
+
+  // ---------------------------------------------------------------- 加入房间
+  class WJoin extends FormScreen {
+    constructor(game, parent) {
+      super(game, '加入房间', parent);
+      this.parent = parent;
+      this.code = '';
+      this.busy = false;
+      this.titleY = 16;
+      this.layout();
+    }
+    layout() {
+      const u = this.game.ui, cx = u.w / 2, W = Math.min(200, u.w - 20);
+      this.fields = {};
+      this.addField('code', cx - 90, u.h - 150, 180, '8 位邀请码（大写英文+数字）', CODE_LEN, normCode);
+      this.widgets = [
+        { x: cx - 100, y: u.h - 112, w: 200, h: 20, gold: true, label: this.busy ? '正在进入…' : '进入房间', enabled: !this.busy, onClick: () => this.submit() },
+        { x: cx - W / 2, y: u.h - 44, w: W, h: 20, label: '返回', enabled: !this.busy, onClick: () => { this.game.ui.hideInput(); this.game.ui.open(this.parent); } }
+      ];
+      this.focus('code');
+    }
+    drawExtra(ui) {
+      const c = ui.ctx, cx = ui.w / 2;
+      Font.center(c, '输入房主给你的 8 位邀请码', cx, 52, '#EAF2FF');
+      Font.center(c, '（大写英文 + 数字，字母会自己变大写）', cx, 72, '#808080');
+      Font.center(c, '进入后如果卡顿：设置 → 画面 → 渲染距离调小（3~4）、画质选「流畅」', cx, 92, '#FFD24A');
+      this.drawFields(ui);
+      if (this.note) Font.center(c, fitText(this.note, ui.w - 8), cx, ui.h - 186, this.noteColor);
+    }
+    async submit() {
+      const code = normCode(this.code);
+      if (code.length !== CODE_LEN) { this.say('邀请码是 ' + CODE_LEN + ' 位大写英文/数字', true); this.focus('code'); return; }
+      this.busy = true;
+      this.say('正在连接房间…');
+      this.layout();
+      const has = await probe(code);
+      if (!has) {
+        this.busy = false;
+        this.say('没有这个房间：邀请码不对，或者房主还没开房', true);
+        this.layout();
+        return;
+      }
+      try { this.game.ui.hideInput(); } catch (e) {}
+      enterLocalMode();
+      try {
+        joinLocalRoom(this.game, code, this);
+        const g = this.game;
+        let n = 0;
+        const iv = setInterval(() => {
+          n++;
+          if (g.p2pGuest && g.p2pGuest.state === 'joined') { clearInterval(iv); tuneGuest(g); }
+          else if (n > 300) clearInterval(iv);
+        }, 200);
+      } catch (e) {
+        this.busy = false;
+        this.say((e && e.message) || '连接失败', true);
+        this.layout();
+      }
+    }
+    onEsc() { this.game.ui.hideInput(); this.game.ui.open(this.parent); }
+  }
+
+  // 暂停菜单里的「开房间」按钮 → 直接打开 WCreate（原来打开的是旧的手动填码界面）
+  try { LocalRoomScreen = WCreate; } catch (e) { try { window.LocalRoomScreen = WCreate; } catch (e2) {} }
+
+  // ---------------------------------------------------------------- 多人游戏主界面
+  MultiplayerScreen.prototype.rows = function () {
+    return Math.max(2, Math.floor((this.game.ui.h - 82 - 150) / 24));
+  };
+  MultiplayerScreen.prototype.openJoin = function () {
+    this.game.ui.hideInput();
+    this.game.ui.open(new WJoin(this.game, this));
+  };
+  MultiplayerScreen.prototype.tapRoom = function (code) {
+    const self = this;
+    this.game.ui.hideInput();
+    probe(code).then(has => {
+      if (!has) { self.say('这个房间已经关掉了', true); self.layout(); return; }
+      enterLocalMode();
+      try { joinLocalRoom(self.game, code, self); } catch (e) { self.say((e && e.message) || '连接失败', true); }
+    });
+  };
+  MultiplayerScreen.prototype.layout = function () {
+    const u = this.game.ui, cx = u.w / 2, n = this.rows(), list = this.list || [];
+    const self = this;
+    this.fields = {};
+    if (!(typeof Account !== 'undefined' && Account.loggedIn)) {
+      this.addField('name', cx - 152, 40, 148, '你的名字（英文/数字/_）', 16, nameOnly);
+    } else {
+      this.name = Account.name;
+    }
+    const pages = Math.max(1, Math.ceil(list.length / n));
+    this.page = clamp(this.page, 0, pages - 1);
+
+    this.widgets = [];
+    this.widgets.push({ x: cx + 106, y: 64, w: 46, h: 14, label: this.loading ? '刷新中' : '刷新', onClick: () => { this.list = null; this.layout(); this.load(); } });
+    list.slice(this.page * n, this.page * n + n).forEach((r, i) => {
+      this.widgets.push({ x: cx + 106, y: 84 + i * 24, w: 46, h: 20, label: '进入', onClick: () => self.tapRoom(r.code) });
+    });
+    if (pages > 1) {
+      this.widgets.push({ x: cx + 106, y: 84 + n * 24, w: 22, h: 14, label: '<', enabled: this.page > 0, onClick: () => { this.page--; this.layout(); } });
+      this.widgets.push({ x: cx + 130, y: 84 + n * 24, w: 22, h: 14, label: '>', enabled: this.page < pages - 1, onClick: () => { this.page++; this.layout(); } });
+    }
+    this.widgets.push({ x: cx - 100, y: u.h - 108, w: 200, h: 22, gold: true, label: '加入房间', onClick: () => this.openJoin() });
+    this.widgets.push({ x: cx - 100, y: u.h - 34, w: 200, h: 20, label: '返回', onClick: () => this.back() });
+    if (this.field) this.focus(this.field);
+  };
+  // 主界面补一行提示：开房间在游戏内的设置里
+  const origDrawExtra = MultiplayerScreen.prototype.drawExtra;
+  if (typeof origDrawExtra === 'function') {
+    MultiplayerScreen.prototype.drawExtra = function (ui) {
+      origDrawExtra.call(this, ui);
+      Font.center(ui.ctx, fitText('想开房间：进入一个世界后，点「设置」→「开房间」', ui.w - 8), ui.w / 2, ui.h - 132, '#909090');
+      Font.center(ui.ctx, fitText('联机卡的话：设置 → 画面 → 渲染距离调小、画质选「流畅」', ui.w - 8), ui.w / 2, ui.h - 148, '#909090');
+    };
+  }
+
+  // 暂停菜单（设置）里放一条常驻小字：卡就调画质
+  if (typeof PauseScreen !== 'undefined' && PauseScreen.prototype && typeof PauseScreen.prototype.layout === 'function') {
+    const layP = PauseScreen.prototype.layout;
+    PauseScreen.prototype.layout = function () {
+      layP.call(this);
+      try {
+        const u = this.game.ui;
+        this.widgets.push({ x: u.w / 2, y: u.h - 14, text: '联机卡的话：画面 → 渲染距离调小（3~4）、画质选「流畅」', color: '#8FA0B0' });
+      } catch (e) {}
+    };
+  }
+
+  window.__WLMC_UI = 1;
+  try { console.log('[联机界面] 已启用：主界面加入房间 / 世界内设置开房间（8 位邀请码）'); } catch (e) {}
+})();
+</script>
 <script src="./relay.js"></script>
 <script>
 (function(){
